@@ -102,4 +102,215 @@ test walk_files {
     return $errors
 } -result {}
 
+set setup_check_last_run {
+    set saved_portdbpath ${macports::portdbpath}
+    set macports::portdbpath [makeDirectory "reclaim_check_last_run_tmpdir"]
+    set lastreclaimfile [makeFile [expr {[clock seconds] - 1209700}] "last_reclaim" ${macports::portdbpath}]
+
+    set had_yesno [info exists macports::ui_options(questions_yesno)]
+    if {$had_yesno} {
+        set saved_yesno $macports::ui_options(questions_yesno)
+    }
+
+    set ::reclaim_test_prompts [list]
+    set ::reclaim_test_yesno_retval 0
+    set ::reclaim_test_main_calls [list]
+    set ::reclaim_test_main_retval 0
+
+    proc _mock_yesno {args} {
+        lappend ::reclaim_test_prompts $args
+        return $::reclaim_test_yesno_retval
+    }
+    set macports::ui_options(questions_yesno) _mock_yesno
+
+    rename macports::reclaim_main _save_reclaim_main
+    proc macports::reclaim_main {opts} {
+        lappend ::reclaim_test_main_calls $opts
+        return $::reclaim_test_main_retval
+    }
+}
+
+set cleanup_check_last_run {
+    if {[info commands _save_reclaim_main] ne ""} {
+        if {[info commands macports::reclaim_main] ne ""} {
+            rename macports::reclaim_main ""
+        }
+        rename _save_reclaim_main macports::reclaim_main
+    }
+    if {[info commands _mock_yesno] ne ""} {
+        rename _mock_yesno ""
+    }
+    if {[info exists had_yesno]} {
+        if {$had_yesno} {
+            set macports::ui_options(questions_yesno) $saved_yesno
+        } else {
+            unset -nocomplain macports::ui_options(questions_yesno)
+        }
+    }
+    removeDirectory "reclaim_check_last_run_tmpdir"
+    if {[info exists saved_portdbpath]} {
+        set macports::portdbpath ${saved_portdbpath}
+    }
+    unset -nocomplain had_yesno saved_yesno saved_portdbpath lastreclaimfile \
+        ::reclaim_test_prompts ::reclaim_test_yesno_retval \
+        ::reclaim_test_main_calls ::reclaim_test_main_retval
+}
+
+test check_last_run_prompts_and_runs_reclaim {
+    When last_reclaim is older than two weeks and user confirms,
+    check_last_run prompts with ReclaimPrompt (default y) and invokes
+    macports::reclaim_main with empty opts.
+} -setup $setup_check_last_run -body {
+    set rc [reclaim::check_last_run]
+    if {$rc != 0} {
+        return "FAIL: expected return code 0, got $rc"
+    }
+    if {[llength $::reclaim_test_prompts] != 1} {
+        return "FAIL: expected 1 prompt, got [llength $::reclaim_test_prompts]"
+    }
+    set prompt_args [lindex $::reclaim_test_prompts 0]
+    if {[lindex $prompt_args 1] ne "ReclaimPrompt"} {
+        return "FAIL: expected qid ReclaimPrompt, got '[lindex $prompt_args 1]'"
+    }
+    if {[lindex $prompt_args 3] ne "y"} {
+        return "FAIL: expected default answer y, got '[lindex $prompt_args 3]'"
+    }
+    if {$::reclaim_test_main_calls ne [list {}]} {
+        return "FAIL: expected reclaim_main called with {}, got '$::reclaim_test_main_calls'"
+    }
+    return "pass"
+} -result "pass" -cleanup $cleanup_check_last_run
+
+test check_last_run_declined_updates_timestamp {
+    When last_reclaim is older than two weeks and user declines,
+    check_last_run skips reclaim_main and updates last_reclaim.
+} -setup $setup_check_last_run -body {
+    set ::reclaim_test_yesno_retval 1
+    set before [clock seconds]
+    set rc [reclaim::check_last_run]
+    if {$rc != 0} {
+        return "FAIL: expected return code 0, got $rc"
+    }
+    if {[llength $::reclaim_test_prompts] != 1} {
+        return "FAIL: expected 1 prompt, got [llength $::reclaim_test_prompts]"
+    }
+    if {[llength $::reclaim_test_main_calls] != 0} {
+        return "FAIL: expected reclaim_main not called, got '$::reclaim_test_main_calls'"
+    }
+    set new_time [reclaim::read_last_run_file]
+    if {![string is integer -strict $new_time] || $new_time < $before} {
+        return "FAIL: expected timestamp >= $before, got '$new_time'"
+    }
+    return "pass"
+} -result "pass" -cleanup $cleanup_check_last_run
+
+test check_last_run_skips_when_recent {
+    When last_reclaim is just under two weeks old,
+    check_last_run neither prompts nor runs reclaim_main.
+} -setup $setup_check_last_run -body {
+    set recent_time [expr {[clock seconds] - 1209500}]
+    makeFile $recent_time "last_reclaim" ${macports::portdbpath}
+    set rc [reclaim::check_last_run]
+    if {$rc != 0} {
+        return "FAIL: expected return code 0, got $rc"
+    }
+    if {[llength $::reclaim_test_prompts] != 0} {
+        return "FAIL: expected 0 prompts, got [llength $::reclaim_test_prompts]"
+    }
+    if {[llength $::reclaim_test_main_calls] != 0} {
+        return "FAIL: expected reclaim_main not called, got '$::reclaim_test_main_calls'"
+    }
+    if {[reclaim::read_last_run_file] ne $recent_time} {
+        return "FAIL: expected last_reclaim to remain '$recent_time', got '[reclaim::read_last_run_file]'"
+    }
+    return "pass"
+} -result "pass" -cleanup $cleanup_check_last_run
+
+test check_last_run_skips_when_disabled {
+    When last_reclaim is "disabled",
+    check_last_run neither prompts nor runs reclaim_main.
+} -setup $setup_check_last_run -body {
+    makeFile "disabled" "last_reclaim" ${macports::portdbpath}
+    set rc [reclaim::check_last_run]
+    if {$rc != 0} {
+        return "FAIL: expected return code 0, got $rc"
+    }
+    if {[llength $::reclaim_test_prompts] != 0} {
+        return "FAIL: expected 0 prompts, got [llength $::reclaim_test_prompts]"
+    }
+    if {[llength $::reclaim_test_main_calls] != 0} {
+        return "FAIL: expected reclaim_main not called, got '$::reclaim_test_main_calls'"
+    }
+    if {[reclaim::read_last_run_file] ne "disabled"} {
+        return "FAIL: expected last_reclaim to remain 'disabled', got '[reclaim::read_last_run_file]'"
+    }
+    return "pass"
+} -result "pass" -cleanup $cleanup_check_last_run
+
+test check_last_run_propagates_reclaim_main_rc {
+    When user confirms the prompt, check_last_run returns the status code
+    from macports::reclaim_main.
+} -setup $setup_check_last_run -body {
+    set ::reclaim_test_main_retval 2
+    set rc [reclaim::check_last_run]
+    if {$rc != 2} {
+        return "FAIL: expected return code 2, got $rc"
+    }
+    return "pass"
+} -result "pass" -cleanup $cleanup_check_last_run
+
+test check_last_run_warns_without_yesno_handler {
+    When questions_yesno is unset (e.g. non-interactive mode),
+    check_last_run warns without running reclaim_main or updating last_reclaim.
+} -setup $setup_check_last_run -body {
+    unset -nocomplain macports::ui_options(questions_yesno)
+    set stale_time [reclaim::read_last_run_file]
+    set ::reclaim_test_warnings [list]
+    rename ui_warn _save_ui_warn
+    proc ui_warn {msg} {
+        lappend ::reclaim_test_warnings $msg
+    }
+    try {
+        set rc [reclaim::check_last_run]
+    } finally {
+        rename ui_warn ""
+        rename _save_ui_warn ui_warn
+    }
+    if {$rc != 0} {
+        return "FAIL: expected return code 0, got $rc"
+    }
+    if {[llength $::reclaim_test_warnings] != 1} {
+        return "FAIL: expected 1 warning, got [llength $::reclaim_test_warnings]"
+    }
+    if {![string match "*sudo port reclaim*" [lindex $::reclaim_test_warnings 0]]} {
+        return "FAIL: unexpected warning '[lindex $::reclaim_test_warnings 0]'"
+    }
+    if {[llength $::reclaim_test_main_calls] != 0} {
+        return "FAIL: expected reclaim_main not called, got '$::reclaim_test_main_calls'"
+    }
+    if {[reclaim::read_last_run_file] ne $stale_time} {
+        return "FAIL: expected last_reclaim to remain '$stale_time', got '[reclaim::read_last_run_file]'"
+    }
+    unset -nocomplain ::reclaim_test_warnings
+    return "pass"
+} -result "pass" -cleanup $cleanup_check_last_run
+
+test check_last_run_skips_when_missing {
+    When last_reclaim does not exist,
+    check_last_run neither prompts nor runs reclaim_main.
+} -setup $setup_check_last_run -body {
+    removeFile "last_reclaim" ${macports::portdbpath}
+    set rc [reclaim::check_last_run]
+    if {$rc != 0} {
+        return "FAIL: expected return code 0, got $rc"
+    }
+    if {[llength $::reclaim_test_prompts] != 0} {
+        return "FAIL: expected 0 prompts, got [llength $::reclaim_test_prompts]"
+    }
+    if {[llength $::reclaim_test_main_calls] != 0} {
+        return "FAIL: expected reclaim_main not called, got '$::reclaim_test_main_calls'"
+    }
+    return "pass"
+} -result "pass" -cleanup $cleanup_check_last_run
+
 cleanupTests

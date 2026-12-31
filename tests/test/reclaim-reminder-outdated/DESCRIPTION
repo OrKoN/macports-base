@@ -1,0 +1,6 @@
+This test checks that the periodic two-week port reclaim reminder is
+postponed while installed ports are outdated and resumes once outdated
+ports have been upgraded.
+
+See ticket #74094,
+https://trac.macports.org/ticket/74094
