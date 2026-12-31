@@ -567,14 +567,8 @@ proc get_outdated_ports {} {
         fatal "getting installed ports failed: $result"
     }
 
-    global macports::cxx_stdlib macports::os_platform macports::os_major
     # Now process the list, keeping only those ports that are outdated
     set results [list]
-    if {${cxx_stdlib} eq "libc++"} {
-        set wrong_stdlib libstdc++
-    } else {
-        set wrong_stdlib libc++
-    }
     foreach i $ilist {
 
         # Get information about the installed port
@@ -594,41 +588,9 @@ proc get_outdated_ports {} {
             }
             continue
         }
-        array unset portinfo
-        array set portinfo [lindex $res 1]
-
-        # Get information about latest available version and revision
-        set latest_version $portinfo(version)
-        set latest_revision     0
-        if {[info exists portinfo(revision)] && $portinfo(revision) > 0} {
-            set latest_revision $portinfo(revision)
-        }
-        set latest_epoch        0
-        if {[info exists portinfo(epoch)]} {
-            set latest_epoch    $portinfo(epoch)
-        }
-
-        # Compare versions, first checking epoch, then version, then revision
-        set comp_result 0
-        if {[$i version] != $latest_version} {
-            set comp_result [expr {[$i epoch] - $latest_epoch}]
-            if { $comp_result == 0 } {
-                set comp_result [vercmp [$i version] $latest_version]
-            }
-        }
-        if { $comp_result == 0 } {
-            set comp_result [expr {[$i revision] - $latest_revision}]
-        }
-        if {$comp_result == 0 && (([$i os_platform] ni [list any "" 0] && [$i os_major] ni [list "" 0]
-                && ([$i os_platform] ne ${os_platform}
-                    || ([$i os_major] ne "any" && [$i os_major] != ${os_major})))
-                || (([catch {$i cxx_stdlib_overridden} cxx_stdlib_overridden] || $cxx_stdlib_overridden == 0)
-                     && (![catch {$i cxx_stdlib} cxx_stdlib_installed] && $cxx_stdlib_installed eq $wrong_stdlib)))} {
-            set comp_result -1
-        }
 
         # Add outdated ports to our results list
-        if { $comp_result < 0 } {
+        if {[macports::port_is_outdated $i [lindex $res 1]]} {
             add_to_portlist_with_defaults results [dict create name $portname version $installed_compound variants [split_variants [$i variants]]]
         }
     }

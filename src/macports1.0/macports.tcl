@@ -4400,6 +4400,100 @@ proc mportsearch {pattern {case_sensitive yes} {matchstyle regexp} {field name}}
     return $matches
 }
 
+# Reads a single PortIndex entry from an already-open file descriptor,
+# reloading quick_index and reopening the index file once if the cached offset
+# is stale.
+# Precondition: [dict exists $macports::quick_index $sourceno $normname] is true.
+# Updates fd_var in the caller if the channel is reopened (or set to "" if
+# reopening fails). Returns {found_name portinfo} on match, or {} if not found.
+proc macports::_lookup_in_index_fd {fd_var source sourceno name normname} {
+    upvar 1 $fd_var fd
+    variable quick_index
+
+    set offset [dict get $quick_index $sourceno $normname]
+    seek $fd $offset
+    gets $fd line
+    if {[catch {set found_name [lindex $line 0]}] || ![string equal -nocase $found_name $name]} {
+        _mports_load_quickindex
+        catch -signal {close $fd}
+        if {[catch {set fd [open [macports::getindex $source] r]} result]} {
+            ui_debug "Can't reopen index file for source $source: $result"
+            set fd ""
+            return {}
+        }
+        if {![dict exists $quick_index $sourceno $normname]} {
+            return {}
+        }
+        set offset [dict get $quick_index $sourceno $normname]
+        seek $fd $offset
+        gets $fd line
+        if {[catch {set found_name [lindex $line 0]}] || ![string equal -nocase $found_name $name]} {
+            return {}
+        }
+    }
+    set len [lindex $line 1]
+    set portinfo [read $fd $len]
+    return [list $found_name $portinfo]
+}
+
+# Variant of mportlookup that reuses open PortIndex channels stored in the
+# caller's dict variable. Callers must release channels with
+# macports::_mportlookup_close_fds when done.
+proc macports::_mportlookup_cached {name index_fds_var} {
+    upvar 1 $index_fds_var index_fds
+    variable quick_index
+    variable sources
+    variable porturl_prefix_map
+
+    if {![info exists index_fds]} {
+        set index_fds [dict create]
+    }
+
+    set normname [string tolower $name]
+    foreach source $sources sourceno [lseq [llength $sources]] {
+        if {![dict exists $quick_index $sourceno $normname]} {
+            continue
+        }
+        set source [lindex $source 0]
+        if {![dict exists $index_fds $sourceno]} {
+            if {[catch {set fd [open [macports::getindex $source] r]} result]} {
+                ui_debug "Can't open index file for source $source: $result"
+                dict set index_fds $sourceno ""
+            } else {
+                dict set index_fds $sourceno $fd
+            }
+        }
+        set fd [dict get $index_fds $sourceno]
+        if {$fd eq ""} {
+            continue
+        }
+        set match [_lookup_in_index_fd fd $source $sourceno $name $normname]
+        dict set index_fds $sourceno $fd
+        if {[llength $match] > 0} {
+            lassign $match found_name portinfo
+            if {[dict exists $portinfo portdir]} {
+                dict set portinfo porturl [dict get $porturl_prefix_map $source]/[dict get $portinfo portdir]
+            }
+            return [list $found_name $portinfo]
+        }
+    }
+    return {}
+}
+
+# Closes all PortIndex channels opened by macports::_mportlookup_cached.
+proc macports::_mportlookup_close_fds {index_fds_var} {
+    upvar 1 $index_fds_var index_fds
+    if {![info exists index_fds]} {
+        return
+    }
+    dict for {_ fd} $index_fds {
+        if {$fd ne ""} {
+            catch -signal {close $fd}
+        }
+    }
+    set index_fds [dict create]
+}
+
 ##
 # Returns the PortInfo for a single named port. The info comes from the
 # PortIndex, and name matching is case-insensitive. Unlike mportsearch, only
@@ -4428,32 +4522,25 @@ proc mportlookup {name} {
         set source [lindex $source 0]
         # The quick index is keyed on the port name, and provides the offset in
         # the main PortIndex where the given port's PortInfo line can be found.
-        set offset [dict get $quick_index $sourceno $normname]
         if {[catch {set fd [open [macports::getindex $source] r]} result]} {
             ui_warn "Can't open index file for source: $source"
         } else {
             macports_try -pass_signal {
-                seek $fd $offset
-                gets $fd line
-                if {[catch {set found_name [lindex $line 0]}] || ![string equal -nocase $found_name $name]} {
-                    _mports_load_quickindex
-                    set offset [dict get $quick_index $sourceno $normname]
-                    seek $fd $offset
-                    gets $fd line
-                    set found_name [lindex $line 0]
+                set match [macports::_lookup_in_index_fd fd $source $sourceno $name $normname]
+                if {[llength $match] > 0} {
+                    lassign $match found_name portinfo
+                    if {[dict exists $portinfo portdir]} {
+                        dict set portinfo porturl [dict get $porturl_prefix_map $source]/[dict get $portinfo portdir]
+                    }
+                    lappend matches $found_name $portinfo
                 }
-                set len [lindex $line 1]
-                set portinfo [read $fd $len]
-
-                if {[dict exists $portinfo portdir]} {
-                    dict set portinfo porturl [dict get $porturl_prefix_map $source]/[dict get $portinfo portdir]
-                }
-                lappend matches $found_name $portinfo
             } on error {_ eOptions} {
                 ui_warn "It looks like your PortIndex file for $source may be corrupt."
                 throw [dict get $eOptions -errorcode] [dict get $eOptions -errorinfo]
             } finally {
-                close $fd
+                if {$fd ne ""} {
+                    close $fd
+                }
             }
             if {[llength $matches] > 0} {
                 # if we have a match, exit. If we don't, continue with the next
@@ -6434,6 +6521,62 @@ proc macports::diagnose_main {opts} {
     package require diagnose 1.0
     diagnose::main $opts
     return 0
+}
+
+##
+# Checks whether an installed registry entry is outdated compared to the
+# given PortInfo dictionary from the port index.
+#
+# @param regref    registry entry for the installed port
+# @param portinfo  PortInfo dictionary for the port from the index
+# @return 1 if outdated, 0 otherwise
+proc macports::port_is_outdated {regref portinfo} {
+    variable cxx_stdlib
+    variable os_platform
+    variable os_major
+
+    if {![dict exists $portinfo version]} {
+        return 0
+    }
+    set latest_version [dict get $portinfo version]
+    set latest_revision [dict getwithdefault $portinfo revision 0]
+    if {![string is integer -strict $latest_revision] || $latest_revision < 0} {
+        set latest_revision 0
+    }
+    set latest_epoch [dict getwithdefault $portinfo epoch 0]
+    if {![string is integer -strict $latest_epoch]} {
+        set latest_epoch 0
+    }
+
+    set installed_version [$regref version]
+    set comp_result 0
+    if {$installed_version ne $latest_version} {
+        set comp_result [expr {[$regref epoch] - $latest_epoch}]
+        if {$comp_result == 0} {
+            set comp_result [vercmp $installed_version $latest_version]
+        }
+    }
+    if {$comp_result == 0} {
+        set comp_result [expr {[$regref revision] - $latest_revision}]
+    }
+    if {$comp_result == 0} {
+        if {${cxx_stdlib} eq "libc++"} {
+            set wrong_stdlib libstdc++
+        } else {
+            set wrong_stdlib libc++
+        }
+        set installed_os_platform [$regref os_platform]
+        set installed_os_major [$regref os_major]
+        if {($installed_os_platform ni [list any "" 0] && $installed_os_major ni [list "" 0]
+                && ($installed_os_platform ne ${os_platform}
+                    || ($installed_os_major ne "any" && $installed_os_major != ${os_major})))
+                || (([catch {$regref cxx_stdlib_overridden} cxx_stdlib_overridden] || $cxx_stdlib_overridden == 0)
+                     && (![catch {$regref cxx_stdlib} cxx_stdlib_installed] && $cxx_stdlib_installed eq $wrong_stdlib))} {
+            set comp_result -1
+        }
+    }
+
+    return [expr {$comp_result < 0}]
 }
 
 ##
