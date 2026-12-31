@@ -574,6 +574,39 @@ namespace eval reclaim {
         write_last_run_file [clock seconds]
     }
 
+    proc has_outdated_ports {} {
+        # Checks whether any active installed port is outdated.
+        #
+        # Returns:
+        #           1 if at least one installed port is outdated, 0 otherwise.
+
+        if {[catch {set ilist [registry::entry installed]} result]} {
+            ui_debug "Failed to query installed ports for reclaim reminder check: $result"
+            return 0
+        }
+
+        set index_fds [dict create]
+        try {
+            foreach i $ilist {
+                set portname [$i name]
+                if {[catch {
+                    set res [macports::_mportlookup_cached $portname index_fds]
+                    set outdated [expr {[llength $res] >= 2 && [macports::port_is_outdated $i [lindex $res 1]]}]
+                } result]} {
+                    ui_debug "Failed to check outdated status for port $portname during reclaim reminder check: $result"
+                    continue
+                }
+                if {$outdated} {
+                    ui_debug "Port $portname is outdated; postponing reclaim reminder."
+                    return 1
+                }
+            }
+        } finally {
+            macports::_mportlookup_close_fds index_fds
+        }
+        return 0
+    }
+
     proc check_last_run {} {
 
         # Periodically warns the user that they haven't run 'port reclaim' in two weeks, and that they should consider doing so.
@@ -591,6 +624,9 @@ namespace eval reclaim {
 
         ui_debug "Checking time since last reclaim run"
         if {[clock seconds] - $time > 1209600} {
+            if {[has_outdated_ports]} {
+                return 0
+            }
             set msg "You haven't run 'sudo port reclaim' in two weeks. It's recommended you run this regularly to reclaim disk space."
             global macports::portdbpath macports::ui_options
             if {[file writable $portdbpath] && [info exists ui_options(questions_yesno)]} {

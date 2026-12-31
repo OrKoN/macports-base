@@ -140,7 +140,7 @@ test reclaim_reminder_postponed_when_ports_outdated {
     Regression test for ticket #74094: when outdated ports exist and
     last_reclaim is stale, the two-week reclaim reminder should be postponed
     without resetting last_reclaim until after outdated ports are upgraded.
-} -constraints knownBug -setup {
+} -setup {
     setup_installed_v1
     set_port_version 2
 } -body {

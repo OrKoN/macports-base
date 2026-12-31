@@ -313,4 +313,161 @@ test check_last_run_skips_when_missing {
     return "pass"
 } -result "pass" -cleanup $cleanup_check_last_run
 
+test check_last_run_postpones_when_outdated_ports_exist {
+    When last_reclaim is stale and outdated ports exist, check_last_run
+    postpones without prompting, running reclaim_main, or updating last_reclaim.
+} -setup $setup_check_last_run -body {
+    set stale_time [reclaim::read_last_run_file]
+    rename reclaim::has_outdated_ports _save_has_outdated_ports
+    proc reclaim::has_outdated_ports {} {
+        return 1
+    }
+    try {
+        set rc [reclaim::check_last_run]
+    } finally {
+        rename reclaim::has_outdated_ports ""
+        rename _save_has_outdated_ports reclaim::has_outdated_ports
+    }
+    if {$rc != 0} {
+        return "FAIL: expected return code 0, got $rc"
+    }
+    if {[llength $::reclaim_test_prompts] != 0} {
+        return "FAIL: expected 0 prompts, got [llength $::reclaim_test_prompts]"
+    }
+    if {[llength $::reclaim_test_main_calls] != 0} {
+        return "FAIL: expected reclaim_main not called, got '$::reclaim_test_main_calls'"
+    }
+    if {[reclaim::read_last_run_file] ne $stale_time} {
+        return "FAIL: expected last_reclaim to remain '$stale_time', got '[reclaim::read_last_run_file]'"
+    }
+    return "pass"
+} -result "pass" -cleanup $cleanup_check_last_run
+
+test has_outdated_ports_multi_port_short_circuit_and_close {
+    has_outdated_ports scans multiple ports, short-circuits on the first
+    outdated port, and always closes cached PortIndex channels.
+} -body {
+    proc _mock_reg_a {cmd} { return "portA" }
+    proc _mock_reg_b {cmd} { return "portB" }
+    proc _mock_reg_c {cmd} { return "portC" }
+    set ::reclaim_test_looked_up [list]
+    set ::reclaim_test_closed 0
+    set ::reclaim_test_outdated_ports [list "portB"]
+
+    rename registry::entry _save_registry_entry
+    rename macports::_mportlookup_cached _save_mportlookup_cached
+    rename macports::_mportlookup_close_fds _save_mportlookup_close_fds
+    rename macports::port_is_outdated _save_port_is_outdated
+
+    proc registry::entry {subcmd args} {
+        return [list _mock_reg_a _mock_reg_b _mock_reg_c]
+    }
+    proc macports::_mportlookup_cached {name fds_var} {
+        upvar 1 $fds_var fds
+        dict set fds 0 "fake_fd"
+        lappend ::reclaim_test_looked_up $name
+        return [list $name [dict create version 2.0]]
+    }
+    proc macports::_mportlookup_close_fds {fds_var} {
+        incr ::reclaim_test_closed
+    }
+    proc macports::port_is_outdated {regref portinfo} {
+        return [expr {[$regref name] in $::reclaim_test_outdated_ports}]
+    }
+
+    try {
+        set res1 [reclaim::has_outdated_ports]
+        set looked1 $::reclaim_test_looked_up
+        set closed1 $::reclaim_test_closed
+
+        set ::reclaim_test_looked_up [list]
+        set ::reclaim_test_outdated_ports [list]
+        set res2 [reclaim::has_outdated_ports]
+        set looked2 $::reclaim_test_looked_up
+        set closed2 $::reclaim_test_closed
+    } finally {
+        rename registry::entry ""
+        rename _save_registry_entry registry::entry
+        rename macports::_mportlookup_cached ""
+        rename _save_mportlookup_cached macports::_mportlookup_cached
+        rename macports::_mportlookup_close_fds ""
+        rename _save_mportlookup_close_fds macports::_mportlookup_close_fds
+        rename macports::port_is_outdated ""
+        rename _save_port_is_outdated macports::port_is_outdated
+        rename _mock_reg_a ""
+        rename _mock_reg_b ""
+        rename _mock_reg_c ""
+        unset -nocomplain ::reclaim_test_looked_up ::reclaim_test_closed ::reclaim_test_outdated_ports
+    }
+
+    if {$res1 != 1 || $looked1 ne [list portA portB] || $closed1 != 1} {
+        return "FAIL: outdated case got res=$res1 looked=$looked1 closed=$closed1"
+    }
+    if {$res2 != 0 || $looked2 ne [list portA portB portC] || $closed2 != 2} {
+        return "FAIL: up-to-date case got res=$res2 looked=$looked2 closed=$closed2"
+    }
+    return "pass"
+} -result "pass"
+
+test has_outdated_ports_handles_missing_and_corrupt_entries {
+    has_outdated_ports skips ports missing from PortIndex or failing lookup /
+    comparison and fails open if registry::entry errors.
+} -body {
+    proc _mock_reg_missing {cmd} { return "missingPort" }
+    proc _mock_reg_corrupt {cmd} { return "corruptPort" }
+    proc _mock_reg_outdated {cmd} { return "outdatedPort" }
+    set ::reclaim_test_reg_fail 0
+
+    rename registry::entry _save_registry_entry
+    rename macports::_mportlookup_cached _save_mportlookup_cached
+    rename macports::port_is_outdated _save_port_is_outdated
+
+    proc registry::entry {subcmd args} {
+        if {$::reclaim_test_reg_fail} {
+            error "simulated registry error"
+        }
+        return [list _mock_reg_missing _mock_reg_corrupt _mock_reg_outdated]
+    }
+    proc macports::_mportlookup_cached {name fds_var} {
+        if {$name eq "missingPort"} {
+            return {}
+        }
+        if {$name eq "corruptPort"} {
+            return [list $name "not a valid dict"]
+        }
+        return [list $name [dict create version 2.0]]
+    }
+    proc macports::port_is_outdated {regref portinfo} {
+        if {[$regref name] eq "corruptPort"} {
+            error "corrupt portinfo dict"
+        }
+        return 1
+    }
+
+    try {
+        set res1 [reclaim::has_outdated_ports]
+        set ::reclaim_test_reg_fail 1
+        set res2 [reclaim::has_outdated_ports]
+    } finally {
+        rename registry::entry ""
+        rename _save_registry_entry registry::entry
+        rename macports::_mportlookup_cached ""
+        rename _save_mportlookup_cached macports::_mportlookup_cached
+        rename macports::port_is_outdated ""
+        rename _save_port_is_outdated macports::port_is_outdated
+        rename _mock_reg_missing ""
+        rename _mock_reg_corrupt ""
+        rename _mock_reg_outdated ""
+        unset -nocomplain ::reclaim_test_reg_fail
+    }
+
+    if {$res1 != 1} {
+        return "FAIL: expected 1 after skipping missing/corrupt entries, got $res1"
+    }
+    if {$res2 != 0} {
+        return "FAIL: expected 0 when registry::entry fails, got $res2"
+    }
+    return "pass"
+} -result "pass"
+
 cleanupTests
